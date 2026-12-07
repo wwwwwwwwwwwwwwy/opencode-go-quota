@@ -1,0 +1,36 @@
+{
+  "name": "opencode-go-quota",
+  "version": "0.1.0",
+  "description": "OpenCode Go quota, live speed, monthly tokens and price in the desktop sidebar",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-desktop",
+    "quota",
+    "opencode-go"
+  ],
+  "exports": {
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "watch": "vite build --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.5"
+  },
+  "devDependencies": {
+    "@opencode/client": "2.4.5",
+    "solid-js": "1.9.17",
+    "typescript": "^5.9.3",
+    "vite": "7.3.7",
+    "vite-plugin-solid": "2.11.10"
+  }
+}
