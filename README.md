@@ -31,17 +31,24 @@ OpenCode Go           17:53
 
 ## Install
 
-The plugin is a local GUI plugin: OpenCode Desktop loads it from its own background server, so it
-must be listed in your **global** `opencode.json(c)`.
+The plugin is a local GUI plugin: OpenCode Desktop loads it from its own background server, so the
+folder has to live where that server looks. `dist/` is committed, so no build step is needed.
+
+**Verified route — drop it in the plugins directory** (local plugin folders there are discovered
+automatically when the background server starts):
 
 ```sh
-git clone https://github.com/wwwwwwwwwwwwwwy/opencode-go-quota.git
-cd opencode-go-quota
-npm install
-npm run build          # dist/ is committed, so this is optional unless you change the source
+git clone https://github.com/wwwwwwwwwwwwwwy/opencode-go-quota.git \
+  ~/.config/opencode/plugins/opencode-go-quota
 ```
 
-Then add the directory (absolute path) to `~/.config/opencode/opencode.jsonc`:
+On Windows that directory is `%USERPROFILE%\.config\opencode\plugins\`:
+
+```powershell
+git clone https://github.com/wwwwwwwwwwwwwwy/opencode-go-quota.git "$env:USERPROFILE\.config\opencode\plugins\opencode-go-quota"
+```
+
+**Alternative** — the docs also accept an absolute path in the global config, `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
@@ -50,8 +57,9 @@ Then add the directory (absolute path) to `~/.config/opencode/opencode.jsonc`:
 }
 ```
 
-Restart the background service once (`opencode service restart`) or fully quit and reopen OpenCode
-Desktop. After that, editing `src/` and rebuilding reloads the card live in every window.
+Either way, restart once (`opencode service restart`) or fully quit and reopen OpenCode Desktop. After
+that, editing `src/` and rebuilding reloads the card live in every window. It then shows up under
+**Settings > Extensions > Plugins** as `opencode-go-quota`.
 
 Requires a Desktop build that ships the GUI plugin SDK (`@opencode/plugin/gui`), tested on 2.4.5.
 
