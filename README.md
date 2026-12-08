@@ -68,9 +68,16 @@ Requires a Desktop build that ships the GUI plugin SDK (`@opencode/plugin/gui`),
 | Part | Source |
 | --- | --- |
 | Plan meters | `client.experimental.usage.limits` — the same data as the app's Go quota popover |
-| Total speed | the app's reactive session store: every session with status `running`, summed |
+| Total speed | `/api/session/active` plus the app's session store: every running session, summed, sampled once a second |
 | Month tokens | `client.experimental.session.stats` over the current monthly window |
 | Period cost | that endpoint again, once per peak window, priced per model per hour |
+
+**Total speed** is an instantaneous rate, not an average over the step: each second the card diffs
+the estimated output tokens of every running agent's current step, divides by the elapsed time, and
+sums. It fades out within a few seconds when an agent stops writing, and the number of agents being
+summed shows next to the label (`×3`). Sessions the window never opened are pulled in with
+`message.sync`, and the running set comes from the server, so background sessions and subagents count
+too.
 
 **Placement.** The GUI API has no slot for the shell sidebar, so the card is attached to the sidebar
 DOM directly under the localized **New session** / **新建会话** row and re-attached by a

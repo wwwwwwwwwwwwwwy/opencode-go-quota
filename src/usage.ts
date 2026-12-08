@@ -12,6 +12,7 @@ export type TokenShape = {
 }
 
 export type MessageLike = {
+  id: string
   type: string
   content?: ReadonlyArray<{ type: string; text?: string }>
   time?: { created: number; firstToken?: number; streamed?: number; completed?: number }
@@ -38,13 +39,24 @@ export interface StepSpeed {
   estimatedSpeed?: number
 }
 
-function estimateOutputTokens(message: MessageLike): number | undefined {
+const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]/
+
+/**
+ * Rough output-token count for a step that is still streaming: CJK characters
+ * count as one token each, everything else as four characters per token.
+ */
+export function estimateOutputTokens(message: MessageLike): number | undefined {
+  let tokens = 0
   let characters = 0
   for (const part of message.content ?? []) {
-    if (part.type === "text" || part.type === "reasoning") characters += (part.text ?? "").length
+    if (part.type !== "text" && part.type !== "reasoning") continue
+    for (const character of part.text ?? "") {
+      characters += 1
+      if (CJK.test(character)) tokens += 1
+    }
   }
   if (characters === 0) return undefined
-  return characters / 4
+  return tokens + (characters - tokens) / 4
 }
 
 export function stepSpeed(message: MessageLike, now: number): StepSpeed {

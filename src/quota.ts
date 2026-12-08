@@ -1,5 +1,5 @@
 import type { Context } from "@opencode/plugin/gui"
-import { formatCompact, formatSpeed, latestAssistant, stepSpeed, totalTokens } from "./usage"
+import { estimateOutputTokens, formatCompact, formatSpeed, latestAssistant, stepSpeed, totalTokens } from "./usage"
 import {
   addTokens,
   costOf,
@@ -190,6 +190,7 @@ export function mountQuota(ctx: Context): QuotaCard {
   let loading = true
   let failed = false
   let speedText = "—"
+  let runningAgents = 0
   let tokenText = "—"
   let costUsd: number | undefined
   let rate = 6.67
@@ -305,7 +306,7 @@ export function mountQuota(ctx: Context): QuotaCard {
     dot.classList.toggle("gq-live", !!go && !loading && !failed)
     state.textContent = loading ? copy.stale : failed ? "" : clock()
 
-    speedCell.label.textContent = copy.speed
+    speedCell.label.textContent = runningAgents > 1 ? `${copy.speed} ×${runningAgents}` : copy.speed
     tokenCell.label.textContent = copy.tokens
     speedCell.value.textContent = speedText
     tokenCell.value.textContent = tokenText
@@ -477,29 +478,113 @@ export function mountQuota(ctx: Context): QuotaCard {
     }
   }
 
+  /** The reactive store of the app's own server; works on the home screen too. */
+  const serverData = () => {
+    const session = ctx.sessions.current()
+    if (session) return session.server.data
+    const ids = ctx.servers.list()
+    for (const id of ids) {
+      const server = ctx.servers.get(id)
+      if (server?.builtin && server.data) return server.data
+    }
+    for (const id of ids) {
+      const server = ctx.servers.get(id)
+      if (server?.data) return server.data
+    }
+    return undefined
+  }
+
+  // Sessions the window has never opened have no messages in the store, so their
+  // live output would not be counted. Pull each running session's messages; the
+  // window only streams updates for the sessions it opened, so background ones
+  // are re-read while they run.
+  const syncedAt = new Map<string, number>()
+  const ensureMessages = (data: ReturnType<typeof serverData>, id: string, ttl: number, always: boolean) => {
+    if (!data) return
+    const now = Date.now()
+    const last = syncedAt.get(id) ?? 0
+    if (now - last < ttl) return
+    if (!always && (data.session.message.list(id) ?? []).length > 0) return
+    syncedAt.set(id, now)
+    void data.session.message.sync(id).catch(() => {})
+  }
+
+  // The store only knows the sessions this window tracks; ask the server for the
+  // full list of running sessions so background agents are counted too.
+  let remoteActive: string[] = []
+  let activePolledAt = 0
+  const pollActive = async () => {
+    activePolledAt = Date.now()
+    try {
+      const map = await ctx.client.session.active()
+      remoteActive = Object.entries(map ?? {})
+        .filter(([, value]) => (value as { type?: string })?.type !== "idle")
+        .map(([id]) => id)
+    } catch {
+      remoteActive = []
+    }
+  }
+
+  // Instantaneous speed per running session: how many output tokens this step
+  // gained since the previous tick, smoothed so it fades out when the agent
+  // stops writing instead of averaging over the whole step.
+  type SpeedState = { messageID: string; tokens: number; at: number; ema: number }
+  const speeds = new Map<string, SpeedState>()
+  const instantaneousSpeed = (
+    sessionID: string,
+    message: Parameters<typeof estimateOutputTokens>[0] & { id: string },
+    now: number,
+  ) => {
+    const estimate = estimateOutputTokens(message) ?? 0
+    const prev = speeds.get(sessionID)
+    if (!prev || prev.messageID !== message.id) {
+      speeds.set(sessionID, { messageID: message.id, tokens: estimate, at: now, ema: 0 })
+      return 0
+    }
+    const elapsed = now - prev.at
+    if (elapsed <= 0) return prev.ema
+    const delta = Math.max(0, estimate - prev.tokens)
+    prev.at = now
+    prev.tokens = estimate
+    const instant = (delta / elapsed) * 1000
+    prev.ema = prev.ema > 0 ? prev.ema * 0.5 + instant * 0.5 : instant
+    if (prev.ema < 0.5) prev.ema = 0
+    return prev.ema
+  }
+
   /** Every running agent (main sessions and subagents), summed; nothing running shows "—". */
   const updateSpeed = () => {
-    const session = ctx.sessions.current()
-    if (!session) {
+    const data = serverData()
+    if (!data) {
       speedText = "—"
       return
     }
-    const data = session.server.data
     const now = Date.now()
+
+    const local = new Set(data.session.active())
+    const ids = new Set<string>([...local, ...remoteActive])
 
     let streaming = 0
     let running = 0
-    for (const id of data.session.active()) {
+    const seen = new Set<string>()
+
+    for (const id of ids) {
+      const isLocal = local.has(id)
+      ensureMessages(data, id, isLocal ? 10_000 : 2_000, !isLocal)
       const latest = latestAssistant(data.session.message.list(id))
       if (!latest) continue
       const statsNow = stepSpeed(latest, now)
       if (!statsNow.active) continue
       running += 1
-      streaming += statsNow.estimatedSpeed ?? statsNow.outputSpeed ?? statsNow.endToEndSpeed ?? 0
+      seen.add(id)
+      streaming += instantaneousSpeed(id, latest, now)
     }
 
+    for (const id of [...speeds.keys()]) if (!seen.has(id)) speeds.delete(id)
+
+    runningAgents = running
     if (running > 0) {
-      speedText = streaming > 0 ? `≈ ${formatSpeed(streaming)}` : copy.generating
+      speedText = streaming >= 1 ? `≈ ${formatSpeed(streaming)}` : copy.generating
       return
     }
     speedText = "—"
@@ -529,10 +614,12 @@ export function mountQuota(ctx: Context): QuotaCard {
   ensureMounted()
   void load()
   void refreshRate()
+  void pollActive()
   updateSpeed()
   paint()
 
   const speedTimer = setInterval(() => {
+    if (Date.now() - activePolledAt > 2_000) void pollActive()
     updateSpeed()
     if (host.isConnected) paint()
     else ensureMounted()
