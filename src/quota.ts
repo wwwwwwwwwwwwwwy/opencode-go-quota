@@ -494,19 +494,36 @@ export function mountQuota(ctx: Context): QuotaCard {
     return undefined
   }
 
-  // Sessions the window has never opened have no messages in the store, so their
-  // live output would not be counted. Pull each running session's messages; the
-  // window only streams updates for the sessions it opened, so background ones
-  // are re-read while they run.
-  const syncedAt = new Map<string, number>()
-  const ensureMessages = (data: ReturnType<typeof serverData>, id: string, ttl: number, always: boolean) => {
-    if (!data) return
+  // The window only streams messages for sessions it opened. For the others ask
+  // the server for just the last assistant message (a few KB) instead of syncing
+  // the store, which would re-read a full page of history every tick.
+  type LatestMessage = Parameters<typeof estimateOutputTokens>[0] & { id: string }
+  const remoteMessages = new Map<string, { at: number; message: LatestMessage }>()
+  let polling = false
+  const pollRemoteMessages = (ids: string[]) => {
+    if (polling || ids.length === 0) return
     const now = Date.now()
-    const last = syncedAt.get(id) ?? 0
-    if (now - last < ttl) return
-    if (!always && (data.session.message.list(id) ?? []).length > 0) return
-    syncedAt.set(id, now)
-    void data.session.message.sync(id).catch(() => {})
+    const todo = ids.filter((id) => now - (remoteMessages.get(id)?.at ?? 0) > 2_000)
+    if (todo.length === 0) return
+    polling = true
+    void Promise.all(
+      todo.map(async (id) => {
+        try {
+          const response = await ctx.client.session.message.list({
+            sessionID: id,
+            limit: 2,
+            order: "desc",
+            type: "assistant",
+          })
+          const message = ((response as unknown as { data?: LatestMessage[] }).data ?? [])[0]
+          if (message) remoteMessages.set(id, { at: Date.now(), message })
+        } catch {
+          /* a session that cannot be read just does not contribute this tick */
+        }
+      }),
+    ).finally(() => {
+      polling = false
+    })
   }
 
   // The store only knows the sessions this window tracks; ask the server for the
@@ -567,19 +584,24 @@ export function mountQuota(ctx: Context): QuotaCard {
     let streaming = 0
     let running = 0
     const seen = new Set<string>()
+    const missing: string[] = []
 
     for (const id of ids) {
-      const isLocal = local.has(id)
-      ensureMessages(data, id, isLocal ? 10_000 : 2_000, !isLocal)
-      const latest = latestAssistant(data.session.message.list(id))
+      const stored = latestAssistant(data.session.message.list(id))
+      let latest = stored as LatestMessage | undefined
+      if (!stored) {
+        missing.push(id)
+        latest = remoteMessages.get(id)?.message
+      }
       if (!latest) continue
-      const statsNow = stepSpeed(latest, now)
+      const statsNow = stepSpeed(latest as never, now)
       if (!statsNow.active) continue
       running += 1
       seen.add(id)
       streaming += instantaneousSpeed(id, latest, now)
     }
 
+    pollRemoteMessages(missing)
     for (const id of [...speeds.keys()]) if (!seen.has(id)) speeds.delete(id)
 
     runningAgents = running
