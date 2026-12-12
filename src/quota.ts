@@ -542,31 +542,27 @@ export function mountQuota(ctx: Context): QuotaCard {
     }
   }
 
-  // Instantaneous speed per running session: how many output tokens this step
-  // gained since the previous tick, smoothed so it fades out when the agent
-  // stops writing instead of averaging over the whole step.
-  type SpeedState = { messageID: string; tokens: number; at: number; ema: number }
-  const speeds = new Map<string, SpeedState>()
-  const instantaneousSpeed = (
-    sessionID: string,
-    message: Parameters<typeof estimateOutputTokens>[0] & { id: string },
-    now: number,
-  ) => {
-    const estimate = estimateOutputTokens(message) ?? 0
-    const prev = speeds.get(sessionID)
-    if (!prev || prev.messageID !== message.id) {
-      speeds.set(sessionID, { messageID: message.id, tokens: estimate, at: now, ema: 0 })
+  // Real-time speed: a sliding 0.8 s window over the estimated output tokens of
+  // every running step, resampled on each stream event (and once a second when
+  // idle so it fades to zero).
+  type Sample = { at: number; tokens: number }
+  const samples = new Map<string, { messageID: string; list: Sample[]; last: number }>()
+  const windowSpeed = (sessionID: string, message: LatestMessage, now: number) => {
+    const tokens = estimateOutputTokens(message as never) ?? 0
+    const entry = samples.get(sessionID)
+    if (!entry || entry.messageID !== message.id) {
+      samples.set(sessionID, { messageID: message.id, list: [{ at: now, tokens }], last: 0 })
       return 0
     }
-    const elapsed = now - prev.at
-    if (elapsed <= 0) return prev.ema
-    const delta = Math.max(0, estimate - prev.tokens)
-    prev.at = now
-    prev.tokens = estimate
-    const instant = (delta / elapsed) * 1000
-    prev.ema = prev.ema > 0 ? prev.ema * 0.5 + instant * 0.5 : instant
-    if (prev.ema < 0.5) prev.ema = 0
-    return prev.ema
+    entry.list.push({ at: now, tokens })
+    const cutoff = now - 800
+    while (entry.list.length > 2 && entry.list[0].at < cutoff) entry.list.shift()
+    const first = entry.list[0]
+    const span = (now - first.at) / 1000
+    if (span < 0.2) return entry.last
+    const speed = Math.max(0, (tokens - first.tokens) / span)
+    entry.last = speed
+    return speed
   }
 
   /** Every running agent (main sessions and subagents), summed; nothing running shows "—". */
@@ -595,21 +591,69 @@ export function mountQuota(ctx: Context): QuotaCard {
       }
       if (!latest) continue
       const statsNow = stepSpeed(latest as never, now)
-      if (!statsNow.active) continue
       running += 1
       seen.add(id)
-      streaming += instantaneousSpeed(id, latest, now)
+      const live = windowSpeed(id, latest, now)
+      // While the agent writes, the sliding window is the real number. Between
+      // steps (tool calls, thinking) keep the step's measured rate instead of
+      // dropping to zero.
+      streaming += live > 0 ? live : (statsNow.outputSpeed ?? statsNow.endToEndSpeed ?? 0)
     }
 
     pollRemoteMessages(missing)
-    for (const id of [...speeds.keys()]) if (!seen.has(id)) speeds.delete(id)
+    for (const id of [...samples.keys()]) if (!seen.has(id)) samples.delete(id)
 
     runningAgents = running
     if (running > 0) {
-      speedText = streaming >= 1 ? `≈ ${formatSpeed(streaming)}` : copy.generating
+      speedText = `≈ ${formatSpeed(streaming)}`
       return
     }
     speedText = "—"
+  }
+
+  // Stream events drive the card: the speed moves while the model writes instead
+  // of stepping once a second. The timer below only keeps the fade-out and the
+  // countdowns alive.
+  let subscribed: ReturnType<typeof serverData>
+  let unsubscribers: Array<() => void> = []
+  let scheduled = false
+  const schedule = () => {
+    if (scheduled || disposed) return
+    scheduled = true
+    requestAnimationFrame(() => {
+      scheduled = false
+      if (disposed) return
+      updateSpeed()
+      if (host.isConnected) paint()
+      else ensureMounted()
+    })
+  }
+  const EVENTS = [
+    "session.step.streamed",
+    "session.step.first-token",
+    "session.step.ended",
+    "session.text.ended",
+    "session.reasoning.ended",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+  ] as const
+  const syncSubscription = () => {
+    const data = serverData()
+    if (data === subscribed) return
+    for (const off of unsubscribers) off()
+    unsubscribers = []
+    subscribed = data
+    if (!data) return
+    for (const type of EVENTS) {
+      try {
+        const off = (data.on as unknown as (t: string, h: () => void) => () => void)(type, schedule)
+        if (typeof off === "function") unsubscribers.push(off)
+      } catch {
+        /* an event the client does not publish is simply skipped */
+      }
+    }
   }
 
   let lastMount = 0
@@ -637,11 +681,13 @@ export function mountQuota(ctx: Context): QuotaCard {
   void load()
   void refreshRate()
   void pollActive()
+  syncSubscription()
   updateSpeed()
   paint()
 
   const speedTimer = setInterval(() => {
     if (Date.now() - activePolledAt > 2_000) void pollActive()
+    syncSubscription()
     updateSpeed()
     if (host.isConnected) paint()
     else ensureMounted()
@@ -663,6 +709,7 @@ export function mountQuota(ctx: Context): QuotaCard {
     dispose: () => {
       disposed = true
       observer.disconnect()
+      for (const off of unsubscribers) off()
       clearInterval(speedTimer)
       clearInterval(slowTimer)
       host.remove()
