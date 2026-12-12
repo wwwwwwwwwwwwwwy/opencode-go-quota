@@ -542,29 +542,6 @@ export function mountQuota(ctx: Context): QuotaCard {
     }
   }
 
-  // Real-time speed: a sliding 0.8 s window over the estimated output tokens of
-  // every running step, resampled on each stream event (and once a second when
-  // idle so it fades to zero).
-  type Sample = { at: number; tokens: number }
-  const samples = new Map<string, { messageID: string; list: Sample[]; last: number }>()
-  const windowSpeed = (sessionID: string, message: LatestMessage, now: number) => {
-    const tokens = estimateOutputTokens(message as never) ?? 0
-    const entry = samples.get(sessionID)
-    if (!entry || entry.messageID !== message.id) {
-      samples.set(sessionID, { messageID: message.id, list: [{ at: now, tokens }], last: 0 })
-      return 0
-    }
-    entry.list.push({ at: now, tokens })
-    const cutoff = now - 800
-    while (entry.list.length > 2 && entry.list[0].at < cutoff) entry.list.shift()
-    const first = entry.list[0]
-    const span = (now - first.at) / 1000
-    if (span < 0.2) return entry.last
-    const speed = Math.max(0, (tokens - first.tokens) / span)
-    entry.last = speed
-    return speed
-  }
-
   /** Every running agent (main sessions and subagents), summed; nothing running shows "—". */
   const updateSpeed = () => {
     const data = serverData()
@@ -579,6 +556,7 @@ export function mountQuota(ctx: Context): QuotaCard {
 
     let streaming = 0
     let running = 0
+    let estimating = false
     const seen = new Set<string>()
     const missing: string[] = []
 
@@ -593,19 +571,18 @@ export function mountQuota(ctx: Context): QuotaCard {
       const statsNow = stepSpeed(latest as never, now)
       running += 1
       seen.add(id)
-      const live = windowSpeed(id, latest, now)
-      // While the agent writes, the sliding window is the real number. Between
-      // steps (tool calls, thinking) keep the step's measured rate instead of
-      // dropping to zero.
-      streaming += live > 0 ? live : (statsNow.outputSpeed ?? statsNow.endToEndSpeed ?? 0)
+      // Same numbers the app's own request panel shows: the live estimate while
+      // the step streams, the measured rate once it ended.
+      if (statsNow.estimatedSpeed !== undefined) estimating = true
+      streaming += statsNow.estimatedSpeed ?? statsNow.outputSpeed ?? statsNow.endToEndSpeed ?? 0
     }
 
     pollRemoteMessages(missing)
-    for (const id of [...samples.keys()]) if (!seen.has(id)) samples.delete(id)
+
 
     runningAgents = running
     if (running > 0) {
-      speedText = `≈ ${formatSpeed(streaming)}`
+      speedText = estimating ? `≈ ${formatSpeed(streaming)}` : formatSpeed(streaming)
       return
     }
     speedText = "—"
