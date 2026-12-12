@@ -571,10 +571,15 @@ export function mountQuota(ctx: Context): QuotaCard {
       const statsNow = stepSpeed(latest as never, now)
       running += 1
       seen.add(id)
-      // Same numbers the app's own request panel shows: the live estimate while
-      // the step streams, the measured rate once it ended.
-      if (statsNow.estimatedSpeed !== undefined) estimating = true
-      streaming += statsNow.estimatedSpeed ?? statsNow.outputSpeed ?? statsNow.endToEndSpeed ?? 0
+      // Real token counts win when the server sent them for this step; otherwise
+      // fall back to the app's own estimate (the number the panel shows with ≈).
+      const exact = usage.get(id)
+      const fresh = exact && now - exact.at < 3_000 ? exact.speed : undefined
+      if (fresh === undefined && statsNow.estimatedSpeed !== undefined) estimating = true
+      streaming +=
+        fresh !== undefined && fresh > 0
+          ? fresh
+          : (statsNow.estimatedSpeed ?? statsNow.outputSpeed ?? statsNow.endToEndSpeed ?? 0)
     }
 
     pollRemoteMessages(missing)
@@ -616,6 +621,27 @@ export function mountQuota(ctx: Context): QuotaCard {
     "session.execution.failed",
     "session.execution.interrupted",
   ] as const
+  // The server reports real token counts per session as they change. When those
+  // arrive during a step, the speed is exact instead of estimated from text.
+  const usage = new Map<string, { output: number; at: number; speed: number }>()
+  const onUsage = (event: { data?: { sessionID?: string; tokens?: { output?: number; reasoning?: number } } }) => {
+    const data = event?.data
+    const id = data?.sessionID
+    if (!id) return
+    const output = (data?.tokens?.output ?? 0) + (data?.tokens?.reasoning ?? 0)
+    const now = Date.now()
+    const prev = usage.get(id)
+    if (prev) {
+      const span = (now - prev.at) / 1000
+      const delta = output - prev.output
+      if (span > 0.05 && delta >= 0) prev.speed = delta / span
+      prev.output = output
+      prev.at = now
+    } else {
+      usage.set(id, { output, at: now, speed: 0 })
+    }
+    schedule()
+  }
   const syncSubscription = () => {
     const data = serverData()
     if (data === subscribed) return
@@ -623,6 +649,12 @@ export function mountQuota(ctx: Context): QuotaCard {
     unsubscribers = []
     subscribed = data
     if (!data) return
+    try {
+      const off = (data.on as unknown as (t: string, h: (e: never) => void) => () => void)("session.usage.updated", onUsage as never)
+      if (typeof off === "function") unsubscribers.push(off)
+    } catch {
+      /* usage events are optional */
+    }
     for (const type of EVENTS) {
       try {
         const off = (data.on as unknown as (t: string, h: () => void) => () => void)(type, schedule)
